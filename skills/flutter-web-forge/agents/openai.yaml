@@ -1,0 +1,4 @@
+interface:
+  display_name: "Flutter Web Forge"
+  short_description: "Build, version and release Flutter Web (JS or WASM)"
+  default_prompt: "Use $flutter-web-forge to build and release a Flutter Web app (S3 or self-hosted static site)."

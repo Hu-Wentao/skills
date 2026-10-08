@@ -37,7 +37,8 @@
         "create-dart-bg-activity",
         "flutter-slang-i18n",
         "release-dart-package-action",
-        "release-flutter-web-s3"
+        "flutter-web-forge",
+        "flutter-web-icon-swap"
       ]
     },
     {

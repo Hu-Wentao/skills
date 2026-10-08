@@ -23,7 +23,8 @@
 - [`create-dart-bg-activity`](skills/create-dart-bg-activity)：创建由 launchd 管理的 Dart macOS 后台进程。
 - [`flutter-slang-i18n`](skills/flutter-slang-i18n)：为 Flutter 项目添加和维护 Slang 国际化。
 - [`release-dart-package-action`](skills/release-dart-package-action)：通过 Git tag 和 GitHub Actions 发布 Dart/Flutter package。
-- [`release-flutter-web-s3`](skills/release-flutter-web-s3)：构建并发布 Flutter Web 到 S3 兼容存储。
+- [`flutter-web-forge`](skills/flutter-web-forge)：构建并发布 Flutter Web（JS/WASM）到 S3 兼容存储或自托管静态站。
+- [`flutter-web-icon-swap`](skills/flutter-web-icon-swap)：替换 Flutter Web 默认图标（favicon、PWA、maskable）并验证缓存。
 
 ### Git 工作流
 
