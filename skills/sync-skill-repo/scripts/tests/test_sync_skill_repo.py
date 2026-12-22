@@ -2916,5 +2916,131 @@ class PrivateHostBatchTests(unittest.TestCase):
             )
 
 
+class PublishFrelyTests(unittest.TestCase):
+    def make_skill(self, root: Path, frontmatter_extra: str = "", files: dict[str, str] | None = None) -> Path:
+        skill = root / "demo-skill"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: Test skill.\n"
+            + frontmatter_extra
+            + "---\n\n# Demo\n",
+            encoding="utf-8",
+        )
+        for relative, content in (files or {}).items():
+            target = skill / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        return skill
+
+    def frely_args(self, skill: Path, **overrides: object) -> SimpleNamespace:
+        values: dict[str, object] = {
+            "skill_dir": str(skill), "frely": True, "dry_run": True,
+            "frely_bin": None, "manifest": None, "premium": [],
+            "repo": None, "destination": None, "project_root": None,
+            "message": None, "expected_upstream_head": None,
+            "expected_source_head": None,
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def test_identity_block_and_flow_forms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            block = self.make_skill(root / "a", "metadata:\n  frely:\n    ref: ada/demo-skill\n")
+            self.assertEqual(
+                MODULE.parse_frely_identity(block),
+                {"ref": "ada/demo-skill", "username": "ada", "slug": "demo-skill", "channel": "stable"},
+            )
+            flow = self.make_skill(root / "b", "metadata: {frely: {ref: ada/demo-skill, channel: beta}}\n")
+            self.assertEqual(MODULE.parse_frely_identity(flow)["channel"], "beta")
+            nested_flow = self.make_skill(root / "c", "metadata:\n  frely: {ref: ada/demo-skill}\n")
+            self.assertEqual(MODULE.parse_frely_identity(nested_flow)["slug"], "demo-skill")
+
+    def test_identity_missing_or_malformed_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, extra in enumerate([
+                "",
+                "metadata:\n  frely:\n    channel: beta\n",
+                "metadata: {frely: {ref: demo-skill}}\n",
+                "metadata: {frely: {ref: ada/demo-skill, channel: nightly}}\n",
+                "metadata: {frely: {ref: ada/demo-skill, token: x}}\n",
+            ]):
+                skill = self.make_skill(root / str(index), extra)
+                with self.assertRaises(MODULE.SyncError):
+                    MODULE.parse_frely_identity(skill)
+
+    def test_denylist_precheck_refuses_config_raw_local_and_identity_number(self) -> None:
+        identity = "metadata: {frely: {ref: ada/demo-skill}}\n"
+        cases = [
+            ({"skills-config/demo-skill/config.yaml": "owner: x\n"}, "skills-config"),
+            ({"_raw/notes.md": "working\n"}, "_raw"),
+            ({"secrets.local.yaml": "id_number: x\n"}, "secrets.local.yaml"),
+            ({"references/leak.md": "applicant 110101199003077758 on file\n"}, "identity number"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, (files, needle) in enumerate(cases):
+                skill = self.make_skill(root / str(index), identity, files)
+                with self.assertRaises(MODULE.SyncError) as caught:
+                    MODULE.publish_frely(self.frely_args(skill))
+                self.assertIn(needle, str(caught.exception))
+                self.assertNotIn("110101199003077758", str(caught.exception))
+            clean = self.make_skill(
+                root / "clean", identity,
+                {"references/ids.md": "order 990101199003077758\n"},
+            )
+            receipt = MODULE.publish_frely(self.frely_args(clean))
+            self.assertTrue(receipt["completed"])
+            self.assertTrue(receipt["dryRun"])
+
+    def test_config_schema_validation_mirrors_manifest_config(self) -> None:
+        identity = "metadata: {frely: {ref: ada/demo-skill}}\n"
+        good = json.dumps({"fields": [{
+            "name": "owner_name", "sensitivity": "private", "required": True,
+            "suggestedScope": "global", "description": "Owner",
+        }]})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = self.make_skill(root / "good", identity, {"config.schema.json": good})
+            receipt = MODULE.publish_frely(self.frely_args(skill))
+            self.assertEqual(receipt["configFields"], ["owner_name"])
+            bad = json.dumps({"fields": [{
+                "name": "version", "sensitivity": "public", "required": False,
+                "suggestedScope": "project", "description": "Version", "default": "V1.0.0",
+            }]})
+            skill = self.make_skill(root / "bad", identity, {"config.schema.json": bad})
+            with self.assertRaises(MODULE.SyncError) as caught:
+                MODULE.publish_frely(self.frely_args(skill))
+            self.assertIn("default", str(caught.exception))
+
+    def test_publish_delegates_to_frely_item_publish_and_checks_ref(self) -> None:
+        identity = "metadata:\n  frely:\n    ref: ada/demo-skill\n    channel: beta\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill = self.make_skill(root, identity)
+            fake = root / "fake-frely"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "echo '{\"ok\":true,\"installName\":\"ada/demo-skill\",\"version\":3,"
+                "\"created\":false,\"unchanged\":false,\"fileCount\":1,\"notices\":[]}'\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            receipt = MODULE.publish_frely(
+                self.frely_args(skill, dry_run=False, frely_bin=str(fake))
+            )
+            self.assertTrue(receipt["completed"])
+            self.assertEqual(receipt["version"], 3)
+            self.assertEqual(receipt["channel"], "beta")
+            fake.write_text(
+                "#!/bin/sh\n"
+                "echo '{\"ok\":true,\"installName\":\"mallory/demo-skill\",\"version\":1}'\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(MODULE.SyncError) as caught:
+                MODULE.publish_frely(self.frely_args(skill, dry_run=False, frely_bin=str(fake)))
+            self.assertIn("mallory/demo-skill", str(caught.exception))
+
 if __name__ == "__main__":
     unittest.main()
