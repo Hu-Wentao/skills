@@ -3042,5 +3042,24 @@ class PublishFrelyTests(unittest.TestCase):
                 MODULE.publish_frely(self.frely_args(skill, dry_run=False, frely_bin=str(fake)))
             self.assertIn("mallory/demo-skill", str(caught.exception))
 
+    def test_manifest_flag_refused_and_receipt_provenance(self) -> None:
+        # frely-cli 0.84.0 `item publish` has no --manifest flag (verified
+        # live 2026-12-22): refuse clearly instead of forwarding a bare
+        # usage error or silently dropping the declaration.
+        identity = "metadata: {frely: {ref: ada/demo-skill}}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            skill = self.make_skill(Path(tmp), identity)
+            with self.assertRaises(MODULE.SyncError) as caught:
+                MODULE.publish_frely(self.frely_args(
+                    skill, dry_run=False, manifest=str(Path(tmp) / "manifest.json"),
+                ))
+            self.assertIn("--manifest is not supported", str(caught.exception))
+            receipt = MODULE.publish_frely(self.frely_args(skill))
+            provenance = receipt["provenance"]
+            self.assertTrue(provenance["sourceDevice"])
+            self.assertIn("T", provenance["publishedAt"])
+            self.assertIsNone(provenance["parentVersion"])
+
+
 if __name__ == "__main__":
     unittest.main()

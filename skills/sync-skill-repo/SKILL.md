@@ -39,7 +39,7 @@ uv run python <skill-root>/scripts/sync_skill_repo.py publish-batch \
 
 ```bash
 uv run python <skill-root>/scripts/sync_skill_repo.py publish <skill-dir> --frely [--dry-run] \
-  [--manifest <capability-manifest.json>] [--premium <path>]...
+  [--premium <path>]...
 ```
 
 The skill declares its Frely identity in SKILL.md frontmatter
@@ -51,7 +51,11 @@ text refuses locally and sends no request), validates the skill-root
 packaging and `skills.publish` to `frely item publish --slug <slug> --json`,
 which embeds `config.schema.json` verbatim as `manifest.config`. `--dry-run`
 runs only the prechecks. The receipt is `sync-skill-repo.publish-frely-receipt.v1`
-JSON; a publish landing under a different ref than declared is an error.
+JSON (with extensible `provenance` source-device/time/parent-version fields
+for later bidirectional sync); a publish landing under a different ref than
+declared is an error. `frely item publish` (cli 0.84.0) takes no `--manifest`
+flag: declare requires/permissions through the `skills.publish` manifest
+argument, or omit it to keep the previous version's manifest.
 
 ## Compatibility commands
 

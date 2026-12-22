@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import socket
+from datetime import datetime, timezone
 import subprocess
 import sys
 import tempfile
@@ -2324,15 +2326,31 @@ def publish_frely(args: argparse.Namespace) -> dict[str, object]:
         "configFields": [field["name"] for field in schema["fields"]] if schema else [],
         "dryRun": bool(args.dry_run),
         "completed": False,
+        # Extensible provenance for later bidirectional skill sync
+        # (newest-wins across devices): where this version came from and
+        # what it was based on. parentVersion stays null until the server
+        # reports the version this publish superseded.
+        "provenance": {
+            "sourceDevice": socket.gethostname(),
+            "publishedAt": datetime.now(timezone.utc).isoformat(),
+            "parentVersion": None,
+        },
     }
     if args.dry_run:
         receipt["completed"] = True
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return receipt
     frely_bin = args.frely_bin or os.environ.get("FRELY_BIN") or "frely"
-    command = [frely_bin, "item", "publish", str(skill_dir), "--slug", identity["slug"]]
     if args.manifest:
-        command += ["--manifest", str(Path(args.manifest).expanduser())]
+        # frely-cli 0.84.0 `item publish` accepts no --manifest flag
+        # (verified live 2026-12-22); forwarding it dies with a bare usage
+        # error and dropping it would silently lose the declaration.
+        raise SyncError(
+            "--manifest is not supported by `frely item publish` (cli 0.84.0); "
+            "declare requires/permissions through the skills.publish manifest "
+            "argument, or omit --manifest to keep the previous version's manifest"
+        )
+    command = [frely_bin, "item", "publish", str(skill_dir), "--slug", identity["slug"]]
     for premium in args.premium or []:
         command += ["--premium", premium]
     command.append("--json")
