@@ -35,6 +35,24 @@ uv run python <skill-root>/scripts/sync_skill_repo.py publish-batch \
 
 `--private-host` authorizes exactly one non-GitHub Git host (for example an internal GitLab). The source repository origin and pushable upstream must both live on that host; anything else still fails closed. This mode exists for project-private skills whose owning project designates an independent private source repository tracked at `skills/<name>`. The Skills CLI update and lock verification are structurally unavailable on private hosts, so `--reinstall` semantics change: each `--install-root` receives an exact mirror of every published skill, verified entry by entry. Without `--install-root` the receipt records `not_managed_private` updates. `--project-root` cannot combine with `--private-host`.
 
+## Publish to Frely
+
+```bash
+uv run python <skill-root>/scripts/sync_skill_repo.py publish <skill-dir> --frely [--dry-run] \
+  [--manifest <capability-manifest.json>] [--premium <path>]...
+```
+
+The skill declares its Frely identity in SKILL.md frontmatter
+`metadata.frely: {ref: username/skill-name, channel: stable|beta}`. The runner
+parses that identity, runs the client denylist precheck (a `skills-config/` or
+`_raw/` directory, any `*.local.yaml`/`*.local.yml`, or identity-number-shaped
+text refuses locally and sends no request), validates the skill-root
+`config.schema.json` against the manifest.config contract, then delegates
+packaging and `skills.publish` to `frely item publish --slug <slug> --json`,
+which embeds `config.schema.json` verbatim as `manifest.config`. `--dry-run`
+runs only the prechecks. The receipt is `sync-skill-repo.publish-frely-receipt.v1`
+JSON; a publish landing under a different ref than declared is an error.
+
 ## Compatibility commands
 
 - `register <repo>`: register a local shared source checkout.

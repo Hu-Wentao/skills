@@ -2019,6 +2019,9 @@ def _publish_project_copy(
 
 
 def publish_skill(args: argparse.Namespace) -> None:
+    if getattr(args, "frely", False):
+        publish_frely(args)
+        return
     if not args.push and not args.reinstall:
         raise SyncError("Publish requires at least one of push or reinstall")
     receipt, local_skill, target = _resolve_publish_receipt(args)
@@ -2042,6 +2045,331 @@ def publish_skill(args: argparse.Namespace) -> None:
         retry_delay=args.retry_delay,
     )
     print("Publish completed: requested push and reinstall steps succeeded.")
+
+
+# --- Frely publication (publish --frely) -------------------------------------
+# Deterministic author-side entry: parse the SKILL.md metadata.frely identity
+# (mirroring frely-cli parseFrelySkillIdentity), run the client denylist
+# precheck (mirroring the relay publish gate, plus refusing a skills-config/
+# directory outright), validate config.schema.json against the manifest.config
+# contract, then delegate packaging + skills.publish to `frely item publish`,
+# which embeds config.schema.json verbatim as manifest.config. A denylist hit
+# fails locally; no request is sent.
+
+_FRELY_REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]{0,63})/([a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)$")
+_IDENTITY_NUMBER = re.compile(
+    r"(?<![0-9A-Za-z])([0-9]{6})((?:19|20)[0-9]{2})(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9A-Za-z])"
+)
+_IDENTITY_REGION_PREFIXES = {
+    "11", "12", "13", "14", "15", "21", "22", "23", "31", "32", "33", "34", "35", "36", "37",
+    "41", "42", "43", "44", "45", "46", "50", "51", "52", "53", "54", "61", "62", "63", "64",
+    "65", "71", "81", "82",
+}
+_FRELY_SCAN_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".ruff_cache"}
+_CONFIG_FIELD_KEYS = {"name", "sensitivity", "required", "suggestedScope", "description"}
+
+
+def _contains_identity_number(text: str) -> bool:
+    import datetime
+
+    for match in _IDENTITY_NUMBER.finditer(text):
+        region, year, month, day = match.groups()
+        if region[:2] not in _IDENTITY_REGION_PREFIXES:
+            continue
+        try:
+            birth = datetime.date(int(year), int(month), int(day))
+        except ValueError:
+            continue
+        if birth > datetime.date.today():
+            continue
+        return True
+    return False
+
+
+def _frontmatter(text: str) -> str | None:
+    match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", text, re.DOTALL)
+    return match.group(1) if match else None
+
+
+def _yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value.split(" #", 1)[0].strip()
+
+
+def _parse_flow_mapping(raw: str) -> dict[str, str] | None:
+    """Parse a one-level YAML flow mapping `{key: value, ...}` of scalars."""
+    value = raw.strip()
+    if not (value.startswith("{") and value.endswith("}")):
+        return None
+    inner = value[1:-1].strip()
+    result: dict[str, str] = {}
+    if not inner:
+        return result
+    # Split on commas that are not inside a nested flow mapping.
+    parts, depth, current = [], 0, ""
+    for char in inner:
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += char
+    parts.append(current)
+    for part in parts:
+        if ":" not in part:
+            return None
+        key, _, item = part.partition(":")
+        result[_yaml_scalar(key)] = item.strip()
+    return result
+
+
+def parse_frely_identity(skill_dir: Path) -> dict[str, str]:
+    """The metadata.frely identity SKILL.md declares; malformed or missing is an error.
+
+    Mirrors frely-cli parseFrelySkillIdentity: only `ref` and `channel` are
+    identity fields, ref is username/skill-name, channel defaults to stable.
+    Supports the block mapping and one-level flow mappings authors write.
+    """
+    skill_file = skill_dir / "SKILL.md"
+    if not skill_file.is_file():
+        raise SyncError(f"Missing {skill_file}")
+    frontmatter = _frontmatter(skill_file.read_text(encoding="utf-8"))
+    fields: dict[str, str] | None = None
+    if frontmatter is not None:
+        lines = frontmatter.splitlines()
+        for index, line in enumerate(lines):
+            if not re.match(r"^metadata:\s*(.*)$", line):
+                continue
+            rest = re.match(r"^metadata:\s*(.*)$", line).group(1).strip()
+            if rest:
+                metadata = _parse_flow_mapping(rest)
+                if metadata is not None and "frely" in metadata:
+                    fields = _parse_flow_mapping(metadata["frely"])
+                break
+            # Block mapping: children are indented under `metadata:`.
+            child_indent = None
+            for child_index in range(index + 1, len(lines)):
+                child = lines[child_index]
+                if not child.strip() or child.lstrip().startswith("#"):
+                    continue
+                indent = len(child) - len(child.lstrip())
+                if indent == 0:
+                    break
+                if child_indent is None:
+                    child_indent = indent
+                if indent != child_indent:
+                    continue
+                frely_match = re.match(r"^\s*frely:\s*(.*)$", child)
+                if not frely_match:
+                    continue
+                frely_rest = frely_match.group(1).strip()
+                if frely_rest:
+                    fields = _parse_flow_mapping(frely_rest)
+                else:
+                    fields = {}
+                    for grandchild in lines[child_index + 1:]:
+                        if not grandchild.strip() or grandchild.lstrip().startswith("#"):
+                            continue
+                        g_indent = len(grandchild) - len(grandchild.lstrip())
+                        if g_indent <= child_indent:
+                            break
+                        item = re.match(r"^\s*([A-Za-z0-9_-]+):\s*(.*)$", grandchild)
+                        if item:
+                            fields[item.group(1)] = _yaml_scalar(item.group(2))
+                break
+            break
+    if fields is None:
+        raise SyncError(
+            "SKILL.md declares no metadata.frely identity; add "
+            "metadata: {frely: {ref: username/skill-name, channel: stable}} "
+            "before publishing to Frely"
+        )
+    for key in fields:
+        if key not in {"ref", "channel"}:
+            raise SyncError(f"SKILL.md metadata.frely.{key} is not a Frely identity field")
+    ref = _yaml_scalar(fields.get("ref", ""))
+    parts = _FRELY_REF.match(ref)
+    if not parts:
+        raise SyncError(
+            "SKILL.md metadata.frely.ref must be username/skill-name, for example ada/review"
+        )
+    channel = _yaml_scalar(fields.get("channel", "stable")) or "stable"
+    if channel not in {"stable", "beta"}:
+        raise SyncError("SKILL.md metadata.frely.channel must be stable or beta")
+    return {"ref": ref, "username": parts.group(1), "slug": parts.group(2), "channel": channel}
+
+
+def frely_denylist_precheck(skill_dir: Path) -> list[Path]:
+    """Refuse a package carrying real user configuration; return publishable files.
+
+    Mirrors the relay gate (skills-config/, _raw/, *.local.yaml/*.local.yml,
+    identity-number-shaped text) and names the offending path, never the
+    number. Runs before any request is sent.
+    """
+    files: list[Path] = []
+    for root, dirs, names in os.walk(skill_dir):
+        dirs[:] = sorted(d for d in dirs if d not in _FRELY_SCAN_SKIP_DIRS)
+        for name in sorted(names):
+            path = Path(root) / name
+            relative = path.relative_to(skill_dir)
+            segments = [part.casefold() for part in relative.parts]
+            if "skills-config" in segments:
+                raise SyncError(
+                    f"The package contains {relative}: Skill config data (skills-config/) "
+                    "must not be published; declare the fields in config.schema.json instead"
+                )
+            if "_raw" in segments:
+                raise SyncError(
+                    f"The package contains {relative}: raw working data (_raw/) must not be published"
+                )
+            if segments[-1].endswith((".local.yaml", ".local.yml")):
+                raise SyncError(
+                    f"The package contains {relative}: local config files (*.local.yaml) "
+                    "hold private data and must not be published"
+                )
+            if path.is_symlink():
+                raise SyncError(f"{relative} is a symbolic link; replace it with the real file before publishing")
+            files.append(relative)
+    for relative in files:
+        try:
+            text = (skill_dir / relative).read_bytes().decode("utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        if "\0" in text:
+            continue
+        if _contains_identity_number(text):
+            raise SyncError(
+                f"The file {relative} contains a string shaped like a Chinese resident "
+                "identity number; remove personal data from the package before publishing"
+            )
+    if Path("SKILL.md") not in files:
+        raise SyncError(f"Missing {skill_dir / 'SKILL.md'}")
+    return files
+
+
+def validate_config_schema(skill_dir: Path) -> dict[str, object] | None:
+    """Validate config.schema.json against the manifest.config contract (relay-strict).
+
+    The file is embedded verbatim as manifest.config by `frely item publish`;
+    unknown keys (for example a resolver-only `default`) are refused here so
+    the author fixes the declaration instead of getting a server 400.
+    """
+    schema_file = skill_dir / "config.schema.json"
+    if not schema_file.is_file():
+        return None
+    try:
+        schema = json.loads(schema_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SyncError(f"config.schema.json is not valid JSON: {exc}") from exc
+    if not isinstance(schema, dict) or set(schema) - {"fields"}:
+        raise SyncError("config.schema.json must be an object with only a 'fields' list (manifest.config)")
+    fields = schema.get("fields")
+    if not isinstance(fields, list) or len(fields) > 64:
+        raise SyncError("config.schema.json fields must be a list of at most 64")
+    seen: set[str] = set()
+    for index, field in enumerate(fields):
+        where = f"config.schema.json fields[{index}]"
+        if not isinstance(field, dict):
+            raise SyncError(f"{where} must be an object")
+        unknown = set(field) - _CONFIG_FIELD_KEYS
+        if unknown:
+            raise SyncError(
+                f"{where} has unsupported key(s) {sorted(unknown)}; manifest.config fields "
+                "declare only name/sensitivity/required/suggestedScope/description "
+                "(resolver-only keys such as 'default' do not publish)"
+            )
+        name = field.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", name):
+            raise SyncError(f"{where}.name must be an identifier")
+        if name in seen:
+            raise SyncError(f"config.schema.json declares {name} more than once")
+        seen.add(name)
+        if field.get("sensitivity") not in {"public", "private", "secret"}:
+            raise SyncError(f"{where}.sensitivity must be public, private or secret")
+        if not isinstance(field.get("required"), bool):
+            raise SyncError(f"{where}.required must be true or false")
+        if field.get("suggestedScope") not in {"project", "global"}:
+            raise SyncError(f"{where}.suggestedScope must be project or global")
+        description = field.get("description")
+        if not isinstance(description, str) or not description.strip() or len(description) > 200:
+            raise SyncError(f"{where}.description must be short text")
+    return schema
+
+
+def publish_frely(args: argparse.Namespace) -> dict[str, object]:
+    """Publish one skill folder to Frely and emit a JSON receipt."""
+    for flag in ("repo", "destination", "project_root", "message",
+                 "expected_upstream_head", "expected_source_head"):
+        if getattr(args, flag, None):
+            raise SyncError(f"--{flag.replace('_', '-')} does not combine with --frely")
+    skill_dir = Path(args.skill_dir).expanduser()
+    if not skill_dir.is_dir():
+        raise SyncError(f"Skill directory does not exist: {skill_dir}")
+    skill_dir = skill_dir.resolve()
+    identity = parse_frely_identity(skill_dir)
+    files = frely_denylist_precheck(skill_dir)
+    schema = validate_config_schema(skill_dir)
+    receipt: dict[str, object] = {
+        "schema": "sync-skill-repo.publish-frely-receipt.v1",
+        "ref": identity["ref"],
+        "channel": identity["channel"],
+        "slug": identity["slug"],
+        "skillDir": str(skill_dir),
+        "fileCount": len(files),
+        "configFields": [field["name"] for field in schema["fields"]] if schema else [],
+        "dryRun": bool(args.dry_run),
+        "completed": False,
+    }
+    if args.dry_run:
+        receipt["completed"] = True
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return receipt
+    frely_bin = args.frely_bin or os.environ.get("FRELY_BIN") or "frely"
+    command = [frely_bin, "item", "publish", str(skill_dir), "--slug", identity["slug"]]
+    if args.manifest:
+        command += ["--manifest", str(Path(args.manifest).expanduser())]
+    for premium in args.premium or []:
+        command += ["--premium", premium]
+    command.append("--json")
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    except OSError as exc:
+        raise SyncError(f"Cannot run {frely_bin} item publish: {exc}") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip().splitlines()
+        raise SyncError(
+            "frely item publish failed: " + (detail[-1] if detail else f"exit {completed.returncode}")
+        )
+    result = None
+    for line in reversed(completed.stdout.strip().splitlines()):
+        try:
+            result = json.loads(line)
+            break
+        except json.JSONDecodeError:
+            continue
+    if not isinstance(result, dict) or "version" not in result:
+        raise SyncError("frely item publish returned no JSON receipt")
+    install_name = str(result.get("installName", ""))
+    if install_name and install_name != identity["ref"]:
+        raise SyncError(
+            f"Published as {install_name}, not the declared {identity['ref']}; "
+            "check which Frely account this computer is signed in to"
+        )
+    receipt.update({
+        "completed": True,
+        "installName": install_name or identity["ref"],
+        "version": result.get("version"),
+        "created": result.get("created"),
+        "unchanged": result.get("unchanged"),
+        "notices": result.get("notices", []),
+    })
+    print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    return receipt
 
 
 def _reject_package_input(path: Path, label: str) -> None:
@@ -2387,6 +2715,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     publish.add_argument("--attempts", type=_positive_int, default=3)
     publish.add_argument("--retry-delay", type=_non_negative_float, default=2.0)
+    publish.add_argument(
+        "--frely",
+        action="store_true",
+        help="publish to Frely instead of the Git source repo: read metadata.frely "
+        "identity, run the denylist precheck, delegate to `frely item publish` "
+        "(config.schema.json becomes manifest.config)",
+    )
+    publish.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="with --frely: identity, denylist and config-schema precheck only, no request",
+    )
+    publish.add_argument("--frely-bin", help="frely CLI binary (default: $FRELY_BIN or frely)")
+    publish.add_argument(
+        "--manifest",
+        help="with --frely: capability manifest JSON file (requires/permissions) "
+        "passed to frely item publish --manifest",
+    )
+    publish.add_argument(
+        "--premium", action="append", default=[],
+        help="with --frely: premium path passed to frely item publish (repeatable)",
+    )
 
     publish_batch_parser = subparsers.add_parser(
         "publish-batch",
